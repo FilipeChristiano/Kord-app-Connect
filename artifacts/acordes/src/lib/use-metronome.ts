@@ -17,8 +17,84 @@ export const ACCENT_CONFIG: Record<
   muted: { label: "Mudo", volume: 0, freq: 0, peak: 0, duration: 0 },
 };
 
-const SCHEDULE_AHEAD = 0.1; // segundos
+// Janela de agendamento à frente. 0,2 s absorve travadas curtas da thread
+// principal (re-render do React a cada batida, animações no celular) sem perder
+// o tempo: os cliques já estão marcados no relógio de áudio.
+const SCHEDULE_AHEAD = 0.2; // segundos
 const LOOKAHEAD_MS = 25;
+// Se o agendador acordar com mais atraso que isto (aba em segundo plano, thread
+// travada), a batida "perdida" já passou: em vez de disparar uma rajada de cliques
+// atrasados de uma vez, ressincroniza e segue no tempo.
+const LATE_RESYNC = 0.05; // segundos
+
+/**
+ * Latência de saída (s): o tempo entre o instante agendado no AudioContext e o
+ * som sair de fato no alto-falante/fone. Com fone Bluetooth chega a 150–300 ms.
+ * Usada para o indicador VISUAL acender junto com o som que se ouve (e não
+ * adiantado em relação a ele).
+ */
+export function getOutputLatency(ctx: AudioContext): number {
+  const withOut = ctx as AudioContext & { outputLatency?: number };
+  const out = typeof withOut.outputLatency === "number" ? withOut.outputLatency : 0;
+  const base = typeof ctx.baseLatency === "number" ? ctx.baseLatency : 0;
+  const v = out > 0 ? out : base;
+  return Number.isFinite(v) ? Math.min(0.5, Math.max(0, v)) : 0;
+}
+
+// ── Núcleo do agendador (puro, testável) ──────────────────────────────────────
+export interface TickState {
+  /** Instante (relógio do AudioContext) do próximo clique a agendar. */
+  nextTime: number;
+  /** Posição do clique dentro do compasso (0..beats*mult-1). */
+  tick: number;
+}
+
+export interface TickEvent {
+  time: number;
+  beatIndex: number;
+  onBeat: boolean;
+  level: AccentLevel;
+}
+
+/**
+ * Devolve os cliques que caem na janela [now, now + ahead) e avança o estado.
+ * 1 tempo = 60/bpm; cada clique = (60/bpm) / mult / pulseFactor.
+ */
+export function collectTicks(
+  state: TickState,
+  now: number,
+  cfg: MetronomeConfig,
+  ahead: number = SCHEDULE_AHEAD,
+): TickEvent[] {
+  const out: TickEvent[] = [];
+  const bpm = Number.isFinite(cfg.bpm) && cfg.bpm > 0 ? cfg.bpm : 0;
+  if (bpm === 0) return out;
+
+  // Atraso grande (thread travada / aba em segundo plano): não despeja cliques
+  // vencidos de uma vez; recomeça logo à frente, mantendo a posição no compasso.
+  if (now - state.nextTime > LATE_RESYNC) state.nextTime = now + 0.02;
+
+  const mult = Math.max(1, cfg.subdivisionMultiplier);
+  const beats = Math.max(1, cfg.beatsPerBar);
+  const totalTicks = beats * mult;
+  const pulse = cfg.pulseFactor && cfg.pulseFactor > 0 ? cfg.pulseFactor : 1;
+  const secondsPerTick = 60 / bpm / mult / pulse;
+
+  let guard = 0;
+  while (state.nextTime < now + ahead && guard++ < 256) {
+    const beatIndex = Math.floor(state.tick / mult);
+    const onBeat = state.tick % mult === 0;
+    out.push({
+      time: state.nextTime,
+      beatIndex,
+      onBeat,
+      level: onBeat ? (cfg.accents[beatIndex] ?? "weak") : "weak",
+    });
+    state.nextTime += secondsPerTick;
+    state.tick = (state.tick + 1) % totalTicks;
+  }
+  return out;
+}
 
 // ── Som do clique (oscilador sintetizado) ────────────────────────────────────
 // Função compartilhada: agenda um clique no `time` (relógio do AudioContext),
@@ -71,6 +147,12 @@ export interface MetronomeConfig {
   subdivisionMultiplier: number;
   /** Acentuação por tempo (índice 0 = tempo 1). */
   accents: AccentLevel[];
+  /**
+   * Cliques de "tempo" por unidade de BPM (padrão 1). Em compasso composto com o
+   * BPM referindo-se à semínima pontuada (6/8, 9/8, 12/8), cada colcheia dura
+   * 1/3 do pulso, então vale 3.
+   */
+  pulseFactor?: number;
 }
 
 export interface UseMetronome {
@@ -108,35 +190,31 @@ export function useMetronome(config: MetronomeConfig): UseMetronome {
     const ctx = audioCtxRef.current;
     if (!ctx) return;
 
-    while (nextNoteTimeRef.current < ctx.currentTime + SCHEDULE_AHEAD) {
-      const cfg = cfgRef.current;
-      const mult = Math.max(1, cfg.subdivisionMultiplier);
-      const beats = Math.max(1, cfg.beatsPerBar);
-      const totalTicks = beats * mult;
-      const tick = currentTickRef.current;
-      const beatIndex = Math.floor(tick / mult);
-      const isOnBeat = tick % mult === 0;
+    const state: TickState = {
+      nextTime: nextNoteTimeRef.current,
+      tick: currentTickRef.current,
+    };
+    const events = collectTicks(state, ctx.currentTime, cfgRef.current);
+    nextNoteTimeRef.current = state.nextTime;
+    currentTickRef.current = state.tick;
 
-      if (isOnBeat) {
-        const level = cfg.accents[beatIndex] ?? "weak";
-        playClick(ctx, ctx.destination, nextNoteTimeRef.current, level);
-        beatQueueRef.current.push({ tick: beatIndex, time: nextNoteTimeRef.current });
+    for (const ev of events) {
+      if (ev.onBeat) {
+        playClick(ctx, ctx.destination, ev.time, ev.level);
+        beatQueueRef.current.push({ tick: ev.beatIndex, time: ev.time });
       } else {
-        playClick(ctx, ctx.destination, nextNoteTimeRef.current, "subdivision");
+        playClick(ctx, ctx.destination, ev.time, "subdivision");
       }
-
-      // Avança o tempo: 1 tempo = 60/bpm; cada tick = (60/bpm) / mult
-      const secondsPerTick = 60 / cfg.bpm / mult;
-      nextNoteTimeRef.current += secondsPerTick;
-      currentTickRef.current = (tick + 1) % totalTicks;
     }
   }, []);
 
   // ── Loop visual sincronizado com o áudio ───────────────────────────────────
+  // O indicador acende na hora em que o clique é OUVIDO (instante agendado +
+  // latência de saída), não quando é agendado — senão fica adiantado no fone.
   const visualLoop = useCallback(() => {
     const ctx = audioCtxRef.current;
     if (ctx) {
-      const now = ctx.currentTime;
+      const now = ctx.currentTime - getOutputLatency(ctx);
       while (beatQueueRef.current.length > 0 && beatQueueRef.current[0].time <= now) {
         const beat = beatQueueRef.current.shift()!;
         setCurrentBeat(beat.tick);
@@ -184,7 +262,14 @@ export function useMetronome(config: MetronomeConfig): UseMetronome {
     }
     const ctx = audioCtxRef.current;
     if (ctx.state === "suspended") {
-      await ctx.resume();
+      try {
+        await ctx.resume();
+      } catch {
+        // Sem permissão de áudio (gesto do usuário ausente): desfaz o estado de
+        // "tocando" para o botão não ficar preso.
+        isRunningRef.current = false;
+        return;
+      }
     }
     currentTickRef.current = 0;
     beatQueueRef.current = [];
@@ -282,6 +367,15 @@ const SYNCED_SCHEDULE_AHEAD = 0.25; // segundos
 const DRIFT_CORRECTION = 0.045; // segundos
 // Acima deste salto, tratamos como seek/pausa: reancoramos e recontamos do zero.
 const SEEK_JUMP = 0.4; // segundos
+// Re-sincronização suave no grafo compartilhado: se a música ficar defasada do
+// clique de forma ESTÁVEL (ex.: o <audio> travou/rebuferizou por 0,1–0,3 s, abaixo
+// do SEEK_JUMP), o clique ficaria deslocado para sempre. Olhamos a MEDIANA dos
+// últimos desvios — o jitter de leitura do currentTime não passa na mediana, só
+// um deslocamento real — e corrigimos aos poucos (sem estalo nem "arrasto").
+const SLEW_WINDOW = 12; // leituras (~300 ms com o agendador a 25 ms)
+const SLEW_THRESHOLD = 0.03; // só age acima de 30 ms de desvio estável
+const SLEW_MAX_SPREAD = 0.03; // leituras muito dispersas = jitter, não age
+const SLEW_STEP = 0.03; // corrige no máximo 30 ms por vez
 
 export function useSyncedMetronome(config: SyncedMetronomeConfig): UseSyncedMetronome {
   const [currentBeat, setCurrentBeat] = useState(0);
@@ -313,6 +407,8 @@ export function useSyncedMetronome(config: SyncedMetronomeConfig): UseSyncedMetr
   // sem estalo). Seguramos o agendamento das NOVAS batidas até este instante do
   // relógio para não sobrepor cliques (evita "duplo"/flam ao calibrar ao vivo).
   const holdUntilRef = useRef(0);
+  // Últimos desvios (posição real − prevista) para a re-sincronização suave.
+  const diffHistoryRef = useRef<number[]>([]);
 
   const cfgRef = useRef(config);
   useEffect(() => {
@@ -395,6 +491,7 @@ export function useSyncedMetronome(config: SyncedMetronomeConfig): UseSyncedMetr
       anchorAt(actualSong, ctxNow, secPerBeat, offset, map);
       beatQueueRef.current = [];
       holdUntilRef.current = ctxNow + SYNCED_SCHEDULE_AHEAD;
+      diffHistoryRef.current = [];
     } else {
       // Posição prevista pela âncora vs. posição real da música.
       const predicted = anchorSongRef.current + (ctxNow - anchorCtxRef.current);
@@ -404,7 +501,25 @@ export function useSyncedMetronome(config: SyncedMetronomeConfig): UseSyncedMetr
         anchorAt(actualSong, ctxNow, secPerBeat, offset, map);
         beatQueueRef.current = [];
         holdUntilRef.current = ctxNow + SYNCED_SCHEDULE_AHEAD;
-      } else if (ownsCtxRef.current && Math.abs(diff) > DRIFT_CORRECTION) {
+        diffHistoryRef.current = [];
+      } else if (!ownsCtxRef.current) {
+        // Grafo compartilhado: a grade corre livre no relógio do ctx (sem perseguir
+        // o jitter do currentTime). Só corrigimos um desvio ESTÁVEL (mediana),
+        // aos poucos — cobre travadas/rebuffer menores que o SEEK_JUMP.
+        const hist = diffHistoryRef.current;
+        hist.push(diff);
+        if (hist.length > SLEW_WINDOW) hist.shift();
+        if (hist.length === SLEW_WINDOW) {
+          const sorted = [...hist].sort((a, b) => a - b);
+          const med = sorted[SLEW_WINDOW >> 1];
+          const spread = sorted[SLEW_WINDOW - 1] - sorted[0];
+          if (Math.abs(med) > SLEW_THRESHOLD && spread < SLEW_MAX_SPREAD) {
+            // med > 0: a música está À FRENTE da prevista → as batidas vêm mais cedo.
+            anchorSongRef.current += Math.max(-SLEW_STEP, Math.min(SLEW_STEP, med));
+            diffHistoryRef.current = [];
+          }
+        }
+      } else if (Math.abs(diff) > DRIFT_CORRECTION) {
         // Desvio pequeno: só corrigimos quando o clique roda num AudioContext
         // SEPARADO da música (sem grafo compartilhado) — aí é preciso perseguir
         // a posição do <audio> para colar na música.
@@ -459,7 +574,8 @@ export function useSyncedMetronome(config: SyncedMetronomeConfig): UseSyncedMetr
   const visualLoop = useCallback(() => {
     const ctx = audioCtxRef.current;
     if (ctx) {
-      const now = ctx.currentTime;
+      // Acende junto com o som ouvido (instante agendado + latência de saída).
+      const now = ctx.currentTime - getOutputLatency(ctx);
       while (beatQueueRef.current.length > 0 && beatQueueRef.current[0].time <= now) {
         const b = beatQueueRef.current.shift()!;
         setCurrentBeat(b.beat);
@@ -527,6 +643,7 @@ export function useSyncedMetronome(config: SyncedMetronomeConfig): UseSyncedMetr
     syncOffsetRef.current = syncOffset;
     beatTimesRef.current = map;
     beatQueueRef.current = [];
+    diffHistoryRef.current = [];
     if (map || secPerBeat > 0) {
       anchorAt(cfgRef.current.getPosition(), ctx.currentTime, secPerBeat, offset, map);
     }

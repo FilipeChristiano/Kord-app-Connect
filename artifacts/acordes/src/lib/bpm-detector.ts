@@ -16,6 +16,14 @@ export interface BpmMetrics {
 
 export interface BpmOption {
   bpm: number;
+  /**
+   * BPM PRECISO (com casas decimais), refinado sobre a faixa INTEIRA mantendo a
+   * âncora da 1ª batida. O `bpm` inteiro serve para exibir; este é o que o
+   * metrônomo deve usar para não se afastar da música ao longo dos minutos.
+   */
+  preciseBpm: number;
+  /** Instante absoluto (s) de uma batida de referência (início do trecho + fase). */
+  anchorSec: number;
   relation: BpmRelation;
   confidence: number; // 0..1 — baseada nas métricas de alinhamento
   phaseSec: number; // posição da 1ª batida no trecho (s), p/ sincronizar o clique
@@ -103,6 +111,18 @@ export async function analyzeBpm(buffer: AudioBuffer): Promise<BpmAnalysis> {
   // ── 6. Validação por oitava: métricas por opção (metade / principal / dobro) ─
   const onsets = pickOnsets(det.env);
   const options = buildOptions(det.env, envRate, det.bpm, onsets);
+
+  // ── 7. BPM preciso: refina cada opção sobre a faixa INTEIRA, mantendo a âncora ─
+  // O BPM inteiro erra até ±0,5 (≈0,5%): ancorado num trecho de 10 s e estendido
+  // como pulso constante, o clique sai 100–250 ms do tempo após 30 s e chega a ~1
+  // batida em 4 min. Aqui alinhamos a grade (pivotando na âncora) aos ataques da
+  // música toda e obtemos o andamento fracionário que se mantém no tempo.
+  const envFull = rectifiedEnvelope(rawEnv);
+  const segStartSec = seg.startFrame / envRate;
+  for (const o of options) {
+    o.anchorSec = segStartSec + o.phaseSec;
+    o.preciseBpm = refineBpmAroundAnchor(envFull, envRate, o.bpm, o.anchorSec);
+  }
 
   return {
     bpm: det.bpm,
@@ -571,6 +591,102 @@ function evaluateCandidate(
   };
 }
 
+// Envelope com a média removida e retificada (realça os ataques).
+function rectifiedEnvelope(raw: Float32Array): Float32Array {
+  const n = raw.length;
+  const env = Float32Array.from(raw);
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += env[i];
+  mean /= n || 1;
+  for (let i = 0; i < n; i++) env[i] = Math.max(0, env[i] - mean);
+  return env;
+}
+
+/**
+ * Refina o BPM com casas decimais mantendo a âncora (a batida já medida).
+ *
+ * A grade é `anchor + k·(60/bpm)`: ao variar o BPM ela PIVOTA na âncora, então a
+ * batida da âncora não se mexe e só o ritmo muda. Cada candidato é pontuado pelo
+ * quanto as batidas da grade, ao longo da faixa INTEIRA, caem em cima dos ataques
+ * reais (núcleo gaussiano estreito → sensível a poucos ms). O BPM certo é o que
+ * mantém o encaixe até o fim da música, não só perto da âncora.
+ *
+ * Devolve `bpm` inalterado quando há poucos ataques para decidir.
+ */
+export function refineBpmAroundAnchor(
+  env: Float32Array,
+  envRate: number,
+  bpm: number,
+  anchorSec: number,
+): number {
+  if (!(bpm > 0) || !(envRate > 0) || env.length < 32) return bpm;
+  const onsets = pickOnsets(env);
+  if (onsets.length < 8) return bpm;
+  const idxs = onsets.map((o) => o.idx);
+  const strengths = onsets.map((o) => o.strength);
+  const hi = idxs.length - 1;
+  const total = env.length;
+  const anchor = anchorSec * envRate;
+
+  // Onset mais próximo (busca binária).
+  const nearest = (pos: number): number => {
+    if (pos <= idxs[0]) return 0;
+    if (pos >= idxs[hi]) return hi;
+    let lo = 0;
+    let h = hi;
+    while (lo < h) {
+      const mid = (lo + h) >> 1;
+      if (idxs[mid] < pos) lo = mid + 1;
+      else h = mid;
+    }
+    return lo > 0 && pos - idxs[lo - 1] <= idxs[lo] - pos ? lo - 1 : lo;
+  };
+
+  const SIGMA = 4; // quadros (~23 ms): quão fino é o encaixe exigido
+  const CUTOFF = 3 * SIGMA;
+  const score = (b: number): number => {
+    const T = (envRate * 60) / b;
+    if (!(T >= 2)) return -1;
+    const kMin = Math.ceil(-anchor / T);
+    const kMax = Math.floor((total - 1 - anchor) / T);
+    let sc = 0;
+    for (let k = kMin; k <= kMax; k++) {
+      const g = anchor + k * T;
+      const oi = nearest(g);
+      const d = Math.abs(idxs[oi] - g);
+      if (d <= CUTOFF) sc += strengths[oi] * Math.exp(-(d * d) / (2 * SIGMA * SIGMA));
+    }
+    return sc;
+  };
+
+  const span = 0.9; // o arredondamento + o erro do trecho cabem em ±0,9 BPM
+  const step = 0.02;
+  let best = bpm;
+  let bestScore = -1;
+  for (let b = bpm - span; b <= bpm + span + 1e-9; b += step) {
+    if (b <= 0) continue;
+    // Desempate: leve preferência por ficar perto do BPM detectado.
+    const sc = score(b) - 1e-6 * Math.abs(b - bpm);
+    if (sc > bestScore) {
+      bestScore = sc;
+      best = b;
+    }
+  }
+  if (!(bestScore > 0)) return bpm;
+
+  // 2ª passada, mais fina, em torno do melhor valor (±0,06 BPM, passo 0,005).
+  const coarse = best;
+  for (let b = coarse - 0.06; b <= coarse + 0.06 + 1e-9; b += 0.005) {
+    if (b <= 0) continue;
+    const sc = score(b);
+    if (sc > bestScore) {
+      bestScore = sc;
+      best = b;
+    }
+  }
+  return Math.round(best * 1000) / 1000;
+}
+
 // Monta exatamente 3 opções: metade, principal (detectado) e dobro.
 function buildOptions(
   env: Float32Array,
@@ -588,6 +704,8 @@ function buildOptions(
     const ev = evaluateCandidate(env, onsets, envRate, bpm, total);
     return {
       bpm,
+      preciseBpm: bpm,
+      anchorSec: 0,
       relation,
       confidence: ev.confidence,
       // + PHASE_LAG_COMP_SEC: a envelope de fluxo enxerga o ataque um pouco

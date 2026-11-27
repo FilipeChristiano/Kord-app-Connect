@@ -457,7 +457,8 @@ export default function BpmDetector({ onApply }: BpmDetectorProps) {
     (index: number) => {
       const opt = result?.options[index];
       if (!opt) return;
-      startMetronomePlayback(opt.bpm, opt.phaseSec, index);
+      // BPM preciso: no trecho de 10 s o inteiro já desalinha o clique do áudio.
+      startMetronomePlayback(opt.preciseBpm > 0 ? opt.preciseBpm : opt.bpm, opt.phaseSec, index);
     },
     [result, startMetronomePlayback],
   );
@@ -498,7 +499,11 @@ export default function BpmDetector({ onApply }: BpmDetectorProps) {
     if (!(finalBpm > 0)) return;
     const bpm = clampBpm(finalBpm);
     const ts = result?.timeSignature ?? null;
-    onApply(bpm, ts);
+    // Se o valor é o da opção detectada (sem ajuste manual), aplica o BPM PRECISO
+    // (com decimais) — é ele que mantém o metrônomo no tempo da música inteira.
+    const opt = result?.options[selectedIndex];
+    const usePrecise = !!opt && opt.preciseBpm > 0 && bpm === opt.bpm;
+    onApply(usePrecise ? Math.round(opt!.preciseBpm * 10) / 10 : bpm, ts);
     setApplied(true);
     const entry: LastConfirmed = { bpm, ts, name: fileName };
     setLastConfirmed(entry);

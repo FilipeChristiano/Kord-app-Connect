@@ -241,9 +241,31 @@ const dialArc = (r: number, a0: number, a1: number): string => {
   return `M ${x0} ${y0} A ${r} ${r} 0 ${large} 1 ${x1} ${y1}`;
 };
 
+// BPM como texto: inteiro sem casas; fracionário com 1 casa e vírgula (pt-BR).
+function formatBpm(v: number): string {
+  return Number.isInteger(v) ? String(v) : v.toFixed(1).replace(".", ",");
+}
+
+// Aceita dígitos e UM separador decimal (vírgula ou ponto), no máx. 1 casa.
+function sanitizeBpmText(raw: string): string {
+  const cleaned = raw.replace(/[^0-9.,]/g, "").replace(",", ".");
+  const [intPart, ...rest] = cleaned.split(".");
+  const dec = rest.join("").slice(0, 1);
+  const hasSep = cleaned.includes(".");
+  return (intPart.slice(0, 3) + (hasSep ? "," + dec : ""));
+}
+
 const DEFAULT_BPM = 90;
 const MIN_BPM = 40;
 const MAX_BPM = 240;
+
+// Compassos compostos (6/8, 9/8, 12/8): o BPM refere-se à SEMÍNIMA PONTUADA (o
+// pulso grande, como na partitura: 6/8 a 60 = 2 pulsos/compasso de 2 s). Cada
+// colcheia dura 1/3 do pulso, então o motor clica 3x por unidade de BPM.
+// (5/8 e 7/8 são assimétricos: o BPM segue contando a colcheia.)
+function getPulseFactor(ts: TimeSignature): number {
+  return ts === "6/8" || ts === "9/8" || ts === "12/8" ? 3 : 1;
+}
 
 function getBeatsPerBar(ts: TimeSignature): number {
   return parseInt(ts.split("/")[0], 10);
@@ -271,6 +293,7 @@ export default function Metronome() {
 
   const beatsPerBar = getBeatsPerBar(timeSignature);
   const subdivisionMultiplier = getSubdivisionMultiplier(subdivision, timeSignature);
+  const pulseFactor = getPulseFactor(timeSignature);
 
   // ── Motor do metrônomo (agendador + som compartilhados) ─────────────────────
   const { isPlaying, currentBeat, stop, toggle, resetBeat } = useMetronome({
@@ -278,6 +301,7 @@ export default function Metronome() {
     beatsPerBar,
     subdivisionMultiplier,
     accents: accentPattern,
+    pulseFactor,
   });
 
   // Salva o padrão de acentuação por compasso (persistência local)
@@ -313,10 +337,13 @@ export default function Metronome() {
   }, [toggle]);
 
   // ── BPM helpers ────────────────────────────────────────────────────────────
-  const setBpmClamped = useCallback((value: number) => {
-    const next = Math.max(MIN_BPM, Math.min(MAX_BPM, Math.round(value)));
+  // `precise`: aceita 1 casa decimal (BPM detectado/digitado, ex.: 97,6). O seletor
+  // circular e o "marcar pulso" seguem em números inteiros.
+  const setBpmClamped = useCallback((value: number, precise = false) => {
+    const rounded = precise ? Math.round(value * 10) / 10 : Math.round(value);
+    const next = Math.max(MIN_BPM, Math.min(MAX_BPM, rounded));
     setBpm(next);
-    setBpmInput(String(next));
+    setBpmInput(formatBpm(next));
   }, []);
 
   // ── Seletor circular (arrastar para mudar BPM) ──────────────────────────────
@@ -375,9 +402,9 @@ export default function Metronome() {
   );
 
   const handleBpmInputBlur = () => {
-    const parsed = parseInt(bpmInput, 10);
-    if (Number.isFinite(parsed)) setBpmClamped(parsed);
-    else setBpmInput(String(bpm));
+    const parsed = parseFloat(bpmInput.replace(",", "."));
+    if (Number.isFinite(parsed)) setBpmClamped(parsed, true);
+    else setBpmInput(formatBpm(bpm));
   };
 
   const resetBpm = () => {
@@ -448,7 +475,9 @@ export default function Metronome() {
   // Aplica o BPM (e compasso, se detectado) vindo do detector de BPM
   const handleDetectedBpm = (detectedBpm: number, ts: TimeSignature | null) => {
     setActivePresetId(null);
-    setBpmClamped(detectedBpm);
+    // O detector mede o pulso na COLCHEIA quando o compasso é 6/8; o metrônomo conta
+    // a semínima pontuada nesses compassos (1/3 da colcheia).
+    setBpmClamped(ts === "6/8" ? detectedBpm / 3 : detectedBpm, true);
     if (ts && ts !== timeSignature) {
       setTimeSignature(ts);
       if (isLongerThanPulse(subdivision, ts)) setSubdivision(pulseSubdivision(ts));
@@ -521,7 +550,7 @@ export default function Metronome() {
                 key={`pulse-${currentBeat}-${isPlaying}`}
                 initial={{ scale: 0.78, opacity: 0.6 }}
                 animate={isPlaying ? { scale: 1.05, opacity: 0 } : { scale: 0.78, opacity: 0 }}
-                transition={{ duration: Math.min(0.6, 60 / bpm * 0.8) }}
+                transition={{ duration: Math.min(0.6, (60 / (bpm * pulseFactor)) * 0.8) }}
                 className={cn(
                   "absolute inset-8 rounded-full border-2",
                   currentBeat === 0 ? "border-primary" : "border-primary/40",
@@ -594,13 +623,14 @@ export default function Metronome() {
 
               {/* Núcleo com BPM */}
               <div className="relative z-10 text-center pointer-events-none">
-                <div className="text-xs uppercase tracking-widest text-muted-foreground mb-1">BPM</div>
+                <div className="text-xs uppercase tracking-widest text-muted-foreground mb-1">
+                  BPM{pulseFactor > 1 ? " · ♩." : ""}
+                </div>
                 <input
                   type="text"
-                  inputMode="numeric"
-                  pattern="[0-9]*"
+                  inputMode="decimal"
                   value={bpmInput}
-                  onChange={(e) => setBpmInput(e.target.value.replace(/[^0-9]/g, ""))}
+                  onChange={(e) => setBpmInput(sanitizeBpmText(e.target.value))}
                   onBlur={handleBpmInputBlur}
                   onKeyDown={(e) => e.key === "Enter" && (e.currentTarget as HTMLInputElement).blur()}
                   className={`font-display font-bold text-foreground bg-transparent text-center w-44 leading-none outline-none focus:text-primary transition-colors notranslate pointer-events-auto ${

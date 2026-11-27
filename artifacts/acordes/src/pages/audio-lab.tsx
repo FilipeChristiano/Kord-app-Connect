@@ -2737,12 +2737,16 @@ function StemMixer({
   // Aplica uma opção (metade/principal/dobro) no motor do clique, ancorando na
   // batida detectada do trecho analisado. Síncrono — trocar de oitava é imediato.
   const applyOptionGrid = useCallback((opt: BpmOption) => {
-    const T = 60 / opt.bpm;
-    const anchor = analysisSegStartRef.current + opt.phaseSec;
+    // BPM PRECISO (fracionário), refinado sobre a música inteira: o inteiro erra
+    // até ±0,5 e, estendido por minutos, deixava o clique sair do tempo (~1 batida
+    // em 4 min). A âncora é a mesma batida medida pelo detector.
+    const bpm = opt.preciseBpm > 0 ? opt.preciseBpm : opt.bpm;
+    const T = 60 / bpm;
+    const anchor = opt.anchorSec > 0 ? opt.anchorSec : analysisSegStartRef.current + opt.phaseSec;
     // Fase da grade no tempo 0 da música (pulso constante passa pela âncora).
     const offset = ((anchor % T) + T) % T;
     setMetroBeats(null);
-    setMetroBpm(Math.max(METRO_MIN_BPM, Math.min(METRO_MAX_BPM, opt.bpm)));
+    setMetroBpm(Math.max(METRO_MIN_BPM, Math.min(METRO_MAX_BPM, bpm)));
     setMetroOffset(offset);
   }, []);
 
@@ -3131,7 +3135,8 @@ function StemMixer({
           ) : (
             <span className="inline-flex items-center gap-1.5 text-[11px] text-foreground/40">
               <span className="notranslate" translate="no">
-                {Math.round(metroBpm)} BPM · {metroTs ?? "4/4"}
+                {Math.round(metroTs === "6/8" ? metroBpm / 3 : metroBpm)} BPM
+                {metroTs === "6/8" ? " ♩." : ""} · {metroTs ?? "4/4"}
               </span>
             </span>
           )}
@@ -3171,7 +3176,7 @@ function StemMixer({
                       className="font-mono tabular-nums text-lg text-foreground leading-none mt-1 notranslate"
                       translate="no"
                     >
-                      {opt.bpm}
+                      {metroTs === "6/8" ? Math.round(opt.bpm / 3) : opt.bpm}
                     </span>
                   </button>
                 );
