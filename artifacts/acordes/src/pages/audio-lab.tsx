@@ -502,6 +502,22 @@ export default function AudioLab() {
     setStep("lendo");
   }, [stopStream, clearStems]);
 
+  // Trocou de música (outro vídeo do YouTube, por nova busca ou por escolher outra
+  // versão): zera a mesa de mistura E o áudio da faixa anterior. Sem isso a mesa
+  // antiga continuava na tela e o "Preparar" reaproveitava o arquivo da música
+  // velha. Só vale no modo de busca por título — num arquivo enviado pelo usuário,
+  // trocar a cifra não muda o áudio dele.
+  const lastYoutubeIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const current = cifraMeta?.youtubeId ?? null;
+    const previous = lastYoutubeIdRef.current;
+    lastYoutubeIdRef.current = current;
+    if (previous !== null && previous !== current && inputMode === "search") {
+      clearStems();
+      audioFileRef.current = null;
+    }
+  }, [cifraMeta?.youtubeId, inputMode, clearStems]);
+
   // Define a fonte de áudio (URL) para o player ao vivo, sem baixar o arquivo
   // inteiro: arquivo enviado vira um blob; no modo pesquisa, tocamos em streaming
   // direto do servidor (que extrai o áudio do YouTube).
@@ -2587,10 +2603,14 @@ const METRO_DEFAULT_BPM = 90;
 
 // Ajuste fino de sincronia do clique (em segundos). O clique agora toca no MESMO
 // AudioContext da música (mesmo relógio de saída), então não há mais a latência
-// do <audio> em streaming para compensar — o padrão é 0. O controle continua
-// disponível como micro-ajuste por gosto/aparelho. A chave v2 ignora os valores
-// +0,08 salvos pelo esquema antigo (ficariam errados no novo caminho).
-const METRO_SYNC_KEY = "harmonic.metroSync2";
+// do <audio> em streaming para compensar. O controle é um micro-ajuste por
+// gosto/aparelho (0 = padrão). A chave v3 descarta os valores salvos pelos
+// esquemas anteriores, que ficariam errados com a compensação abaixo.
+const METRO_SYNC_KEY = "harmonic.metroSync3";
+// Compensação fixa do clique da mesa (s), medida de ouvido numa música real
+// (Gabriela Rocha — Atos 2): o clique soava 40 ms atrasado em relação à música.
+// Negativo = clique mais CEDO. É somada ao ajuste fino do usuário.
+const MIXER_CLICK_COMP_SEC = -0.04;
 const METRO_SYNC_DEFAULT = 0;
 const METRO_SYNC_MIN = -0.3;
 const METRO_SYNC_MAX = 0.4;
@@ -2701,7 +2721,7 @@ function StemMixer({
     bpm: metroBpm,
     beatsPerBar,
     beatOffsetSec: metroOffset,
-    syncOffsetSec: metroSync,
+    syncOffsetSec: metroSync + MIXER_CLICK_COMP_SEC,
     beatTimes: metroBeats ?? undefined,
     volume: metroVol,
     // Clique no MESMO AudioContext em que a música toca: mesmo relógio de saída,
